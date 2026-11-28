@@ -18,7 +18,8 @@ COMPOUNDING = {
     "Daily": 365,
 }
 
-CURRENCIES = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF "}
+CURRENCIES = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF ", "VND": "₫"}
+NO_DECIMALS = {"VND"}  # currencies displayed without cents
 
 
 # ---------------------------------------------------------------- calculations
@@ -80,6 +81,8 @@ def yearly_schedule(amount: float, years: float, rate: float, interest_type: str
 
 
 def fmt(value: float, currency: str) -> str:
+    if currency in NO_DECIMALS:
+        return f"{value:,.0f} {CURRENCIES[currency]}"  # e.g. 263,000,000 ₫
     return f"{CURRENCIES[currency]}{value:,.2f}"
 
 
