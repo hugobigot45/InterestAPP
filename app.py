@@ -168,6 +168,53 @@ def interest_curve(start: date, end: date, years: float, amount: float, rate: fl
     return df
 
 
+ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+SCALES = [(10**12, "trillion"), (10**9, "billion"), (10**6, "million"), (1000, "thousand")]
+
+# (singular, plural, sub-unit singular, sub-unit plural)
+CURRENCY_WORDS = {
+    "EUR": ("euro", "euros", "cent", "cents"),
+    "USD": ("dollar", "dollars", "cent", "cents"),
+    "GBP": ("pound", "pounds", "penny", "pence"),
+    "CHF": ("franc", "francs", "centime", "centimes"),
+    "VND": ("dong", "dong", None, None),
+}
+
+
+def int_to_words(n: int) -> str:
+    """12345 -> 'twelve thousand three hundred forty-five'."""
+    if n < 20:
+        return ONES[n]
+    if n < 100:
+        return TENS[n // 10] + ("-" + ONES[n % 10] if n % 10 else "")
+    if n < 1000:
+        return ONES[n // 100] + " hundred" + (" " + int_to_words(n % 100) if n % 100 else "")
+    for value, name in SCALES:
+        if n >= value:
+            rest = n % value
+            return int_to_words(n // value) + " " + name + (" " + int_to_words(rest) if rest else "")
+    return str(n)
+
+
+def amount_in_words(value: float, currency: str) -> str:
+    """10250.5, 'EUR' -> 'Ten thousand two hundred fifty euros and fifty cents'."""
+    unit, units, sub, subs = CURRENCY_WORDS[currency]
+    cents_total = int(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) * 100)
+    whole, cents = divmod(cents_total, 100)
+    if currency in NO_DECIMALS:
+        whole, cents = round(value), 0
+    cents_text = f"{int_to_words(cents)} {sub if cents == 1 else subs}" if cents and sub else ""
+    if whole == 0 and cents_text:
+        text = cents_text
+    else:
+        text = f"{int_to_words(whole)} {unit if whole == 1 else units}"
+        if cents_text:
+            text += f" and {cents_text}"
+    return text[0].upper() + text[1:]
+
+
 def fmt_date(d: date) -> str:
     return d.strftime("%d %b %Y")
 
@@ -223,6 +270,11 @@ html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
   background: rgba(18,26,47,.75); border:1px solid {BORDER} !important;
   border-radius: 18px !important; backdrop-filter: blur(6px);
 }}
+.words {{
+  color:{MINT}; font-size:.85rem; font-style:italic; line-height:1.35;
+  background: rgba(34,211,166,.07); border:1px dashed rgba(34,211,166,.35);
+  border-radius:10px; padding:.45rem .7rem; margin:-.3rem 0 .6rem;
+}}
 .card-title {{ color:{TEXT}; font-weight:700; font-size:1.05rem; margin: .2rem 0 .8rem; }}
 
 /* Result card */
@@ -277,7 +329,7 @@ def html(markup: str) -> None:
     st.markdown(markup, unsafe_allow_html=True)
 
 
-def growth_chart(df: pd.DataFrame, view: str, payout: str, currency: str) -> alt.LayerChart:
+def growth_chart(df: pd.DataFrame, view: str, payout: str, currency: str, withdraw=None) -> alt.LayerChart:
     """Gradient area chart with hover tooltip and a label on the final value."""
     field = "Interest" if view == "Interest" else "Balance"
     df = df.copy()
@@ -320,8 +372,17 @@ def growth_chart(df: pd.DataFrame, view: str, payout: str, currency: str) -> alt
     end_label = last.mark_text(align="right", dx=-10, dy=-16, fontSize=14, fontWeight="bold",
                                color=TEXT).encode(text="Label:N")
 
+    layers = [area, rule, dots, end_dot, end_label]
+    if withdraw is not None and df["Date"].min() < pd.Timestamp(withdraw) < df["Date"].max():
+        # Early withdrawal: show where the client takes the money out
+        marker = pd.DataFrame({"Date": [pd.Timestamp(withdraw)], "Text": ["Early withdrawal"]})
+        mbase = alt.Chart(marker).encode(x="Date:T")
+        layers.append(mbase.mark_rule(color=RED, strokeWidth=2, strokeDash=[6, 4]))
+        layers.append(mbase.mark_text(align="right", dx=-6, dy=4, color=RED, fontWeight="bold", fontSize=12)
+                      .encode(y=alt.value(12), text="Text:N"))
+
     return (
-        alt.layer(area, rule, dots, end_dot, end_label)
+        alt.layer(*layers)
         .properties(height=340, background="transparent", padding={"left": 5, "right": 15, "top": 25, "bottom": 5})
         .configure_view(strokeWidth=0)
         .configure_axis(labelColor=MUTED, domainColor=BORDER, tickColor=BORDER, labelFontSize=12)
@@ -341,8 +402,8 @@ def main() -> None:
     </div>
     <div class="hero">
       <h1>Watch your savings <span>grow</span>.</h1>
-      <p>Enter your deposit, term and rate to see exactly how much you will receive
-      at maturity, with simple or compound interest.</p>
+      <p>Enter your deposit, term, rates and withdrawal date to see exactly how much you will
+      receive, whether you withdraw before, at or after maturity.</p>
     </div>
     """)
 
@@ -356,27 +417,28 @@ def main() -> None:
             c1, c2 = st.columns([1.5, 1])
             currency = c2.selectbox("Currency", list(CURRENCIES))
             amount = c1.number_input("Amount deposited", min_value=0.01, value=10000.0, step=100.0, format="%.2f")
+            html(f'<div class="words">✍️ {amount_in_words(amount, currency)}</div>')
 
             today = date.today()
             start = st.date_input("Deposit date", value=today, format="DD/MM/YYYY",
                                   min_value=date(1970, 1, 1), max_value=add_months(today, 600))
 
-            term_mode = st.radio("Set the term by", ["Duration", "Withdrawal date"], horizontal=True)
-            if term_mode == "Duration":
-                c3, c4 = st.columns([1.5, 1])
-                term = c3.number_input("Term", min_value=1, max_value=1200, value=5, step=1)
-                unit = c4.selectbox("Unit", ["years", "months"])
-                years = term / 12 if unit == "months" else float(term)
-                end = add_months(start, term if unit == "months" else term * 12)
-                term_label = f"{term} {unit if term != 1 else unit.rstrip('s')}"
-                st.caption(f"Withdrawal date: **{fmt_date(end)}**")
-            else:
-                end = st.date_input("Withdrawal date", value=add_months(start, 60), format="DD/MM/YYYY",
-                                    min_value=start + timedelta(days=1), max_value=start + timedelta(days=36500))
-                years = years_between(start, end)
-                days = (end - start).days
-                term_label = f"{days:,} days"
-                st.caption(f"Term: **{days:,} days** ({years:.2f} years, Actual/365)")
+            # Term of the deposit -> maturity date (end of term)
+            c3, c4 = st.columns([1.5, 1])
+            term = c3.number_input("Term", min_value=1, max_value=1200, value=6, step=1)
+            unit = c4.selectbox("Unit", ["months", "years"])
+            years = term / 12 if unit == "months" else float(term)
+            end = add_months(start, term if unit == "months" else term * 12)
+            term_label = f"{term} {unit if term != 1 else unit.rstrip('s')}"
+            st.caption(f"Maturity date (end of term): **{fmt_date(end)}**")
+
+            # When the client actually takes the money out (before, on or after maturity)
+            withdraw = st.date_input(
+                "Withdrawal date", value=end, format="DD/MM/YYYY",
+                min_value=start + timedelta(days=1), max_value=start + timedelta(days=36500),
+                help="The day you take your money out. Before the maturity date you lose the fixed-term rate "
+                     "and get the non-term rate. After it, the extra days earn the non-term rate.",
+            )
 
             # Rate: slider + typed box, kept in sync
             if "rate_input" not in st.session_state:
@@ -437,41 +499,57 @@ def main() -> None:
         base_after = result["total"] if payout == "end" else amount
         apy = effective_annual_rate(rate, interest_type, periods)
         mode_label = f"{interest_type} · {freq.lower()}" if freq else interest_type
-        # Withdrawing the day before the end of term = whole period paid at the non-term rate
+        # What the client really gets on the withdrawal date
+        received, status = amount_on(withdraw, start, end, amount, result, nonterm_rate, base_after)
+        diff = received["total"] - result["total"]
+        # Withdrawing the day before maturity = whole period paid at the non-term rate
         early, _ = amount_on(end - timedelta(days=1), start, end, amount, result, nonterm_rate, base_after) \
             if (end - start).days > 1 else (result, None)
 
         if payout == "monthly":
             regular = payments[0][1] if payments else 0
-            sub = (f"<span class='badge'>{fmt(regular, currency)} / month</span>"
-                   f"{len(payments)} interest payments · deposit returned on {fmt_date(end)}")
+            how = f"{fmt(regular, currency)} paid every month ({len(payments)} payments)"
             tile4 = ("Monthly payment", fmt(regular, currency))
         elif payout == "upfront":
-            sub = (f"<span class='badge'>+{fmt(result['interest'], currency)}</span>"
-                   f"paid on {fmt_date(start)} · deposit returned on {fmt_date(end)}")
+            how = f"{fmt(result['interest'], currency)} paid on {fmt_date(start)}"
             tile4 = ("Paid on deposit day", fmt(result["interest"], currency))
         else:
-            sub = (f"<span class='badge'>+{fmt(result['interest'], currency)}</span>"
-                   f"interest after {term_label} · {mode_label}")
+            how = f"paid at maturity · {mode_label}"
             tile4 = ("Effective yield (APY)", f"{apy:.2f}%")
+
+        if status == "maturity":
+            status_line = f"✅ Withdrawn at maturity: full fixed-term rate ({rate:.2f}%) · interest {how}"
+        elif status == "early":
+            status_line = (f"⚠️ Withdrawn {(end - withdraw).days:,} days before maturity: the fixed-term rate is lost, "
+                           f"non-term rate ({nonterm_rate:.2f}%) applied for {(withdraw - start).days:,} days")
+            if payout != "end":
+                status_line += ". Interest already paid to you is deducted from the deposit"
+            status_line += f" · <b>−{fmt(-diff, currency)}</b> vs maturity"
+        else:
+            status_line = (f"Withdrawn {(withdraw - end).days:,} days after maturity: fixed-term rate until "
+                           f"{fmt_date(end)}, then non-term rate ({nonterm_rate:.2f}%) · <b>+{fmt(diff, currency)}</b>")
+
+        tile3 = ("If withdrawn before term", fmt(early["total"], currency), "neg") if status == "maturity" \
+            else (f"At maturity · {fmt_date(end)}", fmt(result["total"], currency), "")
 
         html(f"""
         <div class="result">
-          <div class="label">You will receive in total</div>
-          <div class="amount">{fmt(result['total'], currency)}</div>
-          <div class="sub">{sub}</div>
-          <div class="dates">📅 {fmt_date(start)} &nbsp;→&nbsp; {fmt_date(end)} · Interest paid: {payout_label.lower()}</div>
+          <div class="label">You will receive on {fmt_date(withdraw)}</div>
+          <div class="amount">{fmt(received['total'], currency)}</div>
+          <div class="sub"><span class="badge">+{fmt(received['interest'], currency)} interest</span>{status_line}</div>
+          <div class="dates">📅 Deposit {fmt_date(start)} · Term {term_label} · Maturity {fmt_date(end)}
+          · Withdrawal {fmt_date(withdraw)}</div>
         </div>
         <div class="kpis">
-          <div class="kpi"><div class="k">Amount deposited</div><div class="v">{fmt(result['principal'], currency)}</div></div>
-          <div class="kpi"><div class="k">Interest earned</div><div class="v gain">+{fmt(result['interest'], currency)}</div></div>
-          <div class="kpi"><div class="k">If withdrawn before term</div><div class="v neg">{fmt(early['total'], currency)}</div></div>
+          <div class="kpi"><div class="k">Amount deposited</div><div class="v">{fmt(received['principal'], currency)}</div></div>
+          <div class="kpi"><div class="k">Interest earned</div><div class="v gain">+{fmt(received['interest'], currency)}</div></div>
+          <div class="kpi"><div class="k">{tile3[0]}</div><div class="v {tile3[2]}">{tile3[1]}</div></div>
           <div class="kpi"><div class="k">{tile4[0]}</div><div class="v">{tile4[1]}</div></div>
         </div>
         """)
 
         tab_growth, tab_dates, tab_compare, tab_table = st.tabs(
-            ["📈 Growth", "📅 Withdraw on…", "⚖️ Simple vs Compound", "📋 Schedule"]
+            ["📈 Growth", "📅 Other withdrawal dates", "⚖️ Simple vs Compound", "📋 Schedule"]
         )
 
         # ------------------------------------------------------------ chart
@@ -481,6 +559,8 @@ def main() -> None:
             curve = interest_curve(start, end, years, amount, rate, interest_type, periods, payout, payments, result)
             caption = {"end": "Interest earned so far", "monthly": "Interest paid to you so far",
                        "upfront": "Interest paid to you on day one"}[payout]
+            if status == "early":
+                caption = "Interest if you keep the money until maturity"
             headline = result["interest"] if view == "Interest" else result["total"]
             html(f"""
             <div class="chart-head">
@@ -489,51 +569,21 @@ def main() -> None:
               <div class="small">by {fmt_date(end)}</div>
             </div>
             """)
-            st.altair_chart(growth_chart(curve, view, payout, currency), width="stretch")
+            st.altair_chart(growth_chart(curve, view, payout, currency, withdraw), width="stretch")
 
         # ----------------------------------------------------- withdraw on…
         with tab_dates:
-            html('<div class="note">Pick any withdrawal date to see how much you would receive on that day.</div>')
-            pick = st.date_input("Withdraw on", value=end, format="DD/MM/YYYY",
-                                 min_value=start + timedelta(days=1), max_value=start + timedelta(days=36500))
-            at_pick, status = amount_on(pick, start, end, amount, result, nonterm_rate, base_after)
-            diff = at_pick["total"] - result["total"]
-            if status == "early":
-                rule = (f"⚠️ <b class='neg'>Early withdrawal</b>: you lose the fixed-term rate ({rate:.2f}%). "
-                        f"The bank pays the non-term rate ({nonterm_rate:.2f}%) for {(pick - start).days:,} days.")
-                if payout != "end":
-                    rule += " Interest already paid to you is deducted from the deposit you get back."
-            elif status == "after":
-                rule = (f"Term ended on {fmt_date(end)}. "
-                        f"{'The amount at maturity' if payout == 'end' else 'Your deposit'} then earns the non-term "
-                        f"rate ({nonterm_rate:.2f}%) for {(pick - end).days:,} more days.")
-            else:
-                rule = f"✅ End of term: you get the full fixed-term rate ({rate:.2f}%)."
-            if pick == end:
-                diff_text = "This is your planned withdrawal date."
-            elif diff < 0:
-                diff_text = f"<b class='neg'>−{fmt(-diff, currency)}</b> compared with withdrawing on {fmt_date(end)}."
-            else:
-                diff_text = f"<b>+{fmt(diff, currency)}</b> compared with withdrawing on {fmt_date(end)}."
-            html(f"""
-            <div class="compare">
-              <div class="cmp best"><div class="t">If you withdraw on {fmt_date(pick)}</div>
-                <div class="v">{fmt(at_pick['total'], currency)}</div>
-                <div class="d">+{fmt(at_pick['interest'], currency)} interest · {(pick - start).days:,} days</div></div>
-              <div class="cmp"><div class="t">Planned · {fmt_date(end)}</div>
-                <div class="v">{fmt(result['total'], currency)}</div>
-                <div class="d">+{fmt(result['interest'], currency)} interest</div></div>
-            </div>
-            <div class="note">{rule}<br>{diff_text}</div>
-            """)
-
-            st.markdown("**Quick view: amount by withdrawal date**")
+            html(f"""<div class="note">How much you would receive with other withdrawal dates.
+            Before maturity ({fmt_date(end)}) the bank pays the non-term rate ({nonterm_rate:.2f}%);
+            at maturity you get the fixed-term rate ({rate:.2f}%).</div>""")
             milestones = []
             dates = [(add_months(start, m), label) for m, label in
                      [(1, "1 month"), (3, "3 months"), (6, "6 months"), (12, "1 year"),
                       (24, "2 years"), (36, "3 years"), (60, "5 years"), (120, "10 years")]]
             if end not in [d for d, _ in dates]:
-                dates.append((end, "End of term"))
+                dates.append((end, "Maturity"))
+            if withdraw not in [d for d, _ in dates]:
+                dates.append((withdraw, "Your withdrawal date"))
             for d, label in sorted(dates):
                 res, st_ = amount_on(d, start, end, amount, result, nonterm_rate, base_after)
                 milestones.append({
