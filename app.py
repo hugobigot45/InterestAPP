@@ -6,7 +6,9 @@ Run locally:
     streamlit run app.py
 """
 
+import calendar
 import math
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 import altair as alt
@@ -25,6 +27,7 @@ COMPOUNDING = {
 
 CURRENCIES = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF ", "VND": "₫"}
 NO_DECIMALS = {"VND"}  # currencies displayed without cents
+SLIDER_MAX = 20.0  # slider goes to 20 %; the typed box accepts up to 100 %
 
 # Brand colours
 MINT = "#22D3A6"
@@ -124,6 +127,22 @@ def growth_curve(amount: float, years: float, rate: float, interest_type: str, p
     return pd.DataFrame(rows)
 
 
+def add_months(d: date, months: int) -> date:
+    """Same day N months later (31 Jan + 1 month = 28/29 Feb)."""
+    y, m = divmod(d.month - 1 + months, 12)
+    year, month = d.year + y, m + 1
+    return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def years_between(start: date, end: date) -> float:
+    """Day count Actual/365: exact number of days divided by 365."""
+    return (end - start).days / 365
+
+
+def fmt_date(d: date) -> str:
+    return d.strftime("%d %b %Y")
+
+
 def fmt(value: float, currency: str) -> str:
     if currency in NO_DECIMALS:
         return f"{value:,.0f} {CURRENCIES[currency]}"  # e.g. 263,000,000 ₫
@@ -186,6 +205,7 @@ html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
 .result .label {{ color: rgba(255,255,255,.8); font-size:.9rem; font-weight:500; text-transform:uppercase; letter-spacing:.08em; }}
 .result .amount {{ color:#fff; font-size: clamp(2.2rem, 5vw, 3.2rem); font-weight:800; letter-spacing:-.02em; margin:.2rem 0 .4rem; }}
 .result .sub {{ color: rgba(255,255,255,.9); font-size:.95rem; }}
+.result .dates {{ color: rgba(255,255,255,.85); font-size:.9rem; margin-top:.7rem; }}
 .result .badge {{
   display:inline-block; background: rgba(255,255,255,.18); color:#fff; font-weight:600;
   padding:.2rem .6rem; border-radius:999px; margin-right:.4rem;
@@ -208,6 +228,7 @@ html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
 .cmp .d {{ color:{MINT}; font-size:.85rem; font-weight:600; }}
 .note {{ color:{MUTED}; font-size:.9rem; }}
 .note b {{ color:{MINT}; }}
+.note b.neg {{ color:#F87171; }}
 
 /* Tabs */
 button[data-baseweb="tab"] {{ font-weight:600; }}
@@ -246,16 +267,49 @@ def main() -> None:
         with st.container(border=True):
             html('<div class="card-title">Your deposit</div>')
 
-            c1, c2 = st.columns([2.2, 1])
+            c1, c2 = st.columns([1.5, 1])
             currency = c2.selectbox("Currency", list(CURRENCIES))
             amount = c1.number_input("Amount deposited", min_value=0.01, value=10000.0, step=100.0, format="%.2f")
 
-            c3, c4 = st.columns([2.2, 1])
-            term = c3.number_input("Term", min_value=1, max_value=1200, value=5, step=1)
-            unit = c4.selectbox("Unit", ["years", "months"])
-            years = term / 12 if unit == "months" else float(term)
+            today = date.today()
+            start = st.date_input("Deposit date", value=today, format="DD/MM/YYYY",
+                                  min_value=date(1970, 1, 1), max_value=add_months(today, 600))
 
-            rate = st.slider("Annual interest rate (%)", min_value=0.0, max_value=20.0, value=3.5, step=0.05, format="%.2f%%")
+            term_mode = st.radio("Set the term by", ["Duration", "Withdrawal date"], horizontal=True)
+            if term_mode == "Duration":
+                c3, c4 = st.columns([1.5, 1])
+                term = c3.number_input("Term", min_value=1, max_value=1200, value=5, step=1)
+                unit = c4.selectbox("Unit", ["years", "months"])
+                years = term / 12 if unit == "months" else float(term)
+                end = add_months(start, term if unit == "months" else term * 12)
+                term_label = f"{term} {unit if term != 1 else unit.rstrip('s')}"
+                st.caption(f"Withdrawal date: **{fmt_date(end)}**")
+            else:
+                end = st.date_input("Withdrawal date", value=add_months(start, 60), format="DD/MM/YYYY",
+                                    min_value=start + timedelta(days=1), max_value=start + timedelta(days=36500))
+                years = years_between(start, end)
+                days = (end - start).days
+                term_label = f"{days:,} days"
+                st.caption(f"Term: **{days:,} days** ({years:.2f} years, Actual/365)")
+
+            # Rate: slider + typed box, kept in sync
+            if "rate_input" not in st.session_state:
+                st.session_state.rate_input = 3.5
+                st.session_state.rate_slider = 3.5
+
+            def rate_from_slider():
+                st.session_state.rate_input = st.session_state.rate_slider
+
+            def rate_from_input():
+                st.session_state.rate_slider = min(st.session_state.rate_input, SLIDER_MAX)
+
+            st.markdown("**Annual interest rate (%)**")
+            r1, r2 = st.columns([1.5, 1], vertical_alignment="center")
+            r1.slider("Rate slider", min_value=0.0, max_value=SLIDER_MAX, step=0.05, format="%.2f%%",
+                      key="rate_slider", on_change=rate_from_slider, label_visibility="collapsed")
+            r2.number_input("Rate", min_value=0.0, max_value=100.0, step=0.05, format="%.2f",
+                            key="rate_input", on_change=rate_from_input, label_visibility="collapsed")
+            rate = st.session_state.rate_input
 
             interest_type = st.radio("Interest type", ["Compound", "Simple"], horizontal=True)
             periods = 12
@@ -275,7 +329,6 @@ def main() -> None:
 
         apy = effective_annual_rate(rate, interest_type, periods)
         dbl = doubling_time(rate, interest_type, periods)
-        term_label = f"{term} {unit if term != 1 else unit.rstrip('s')}"
         mode_label = f"{interest_type} · {freq.lower()}" if freq else interest_type
 
         html(f"""
@@ -284,6 +337,7 @@ def main() -> None:
           <div class="amount">{fmt(result['total'], currency)}</div>
           <div class="sub"><span class="badge">+{fmt(result['interest'], currency)}</span>
           interest after {term_label} · {mode_label}</div>
+          <div class="dates">📅 {fmt_date(start)} &nbsp;→&nbsp; {fmt_date(end)}</div>
         </div>
         <div class="kpis">
           <div class="kpi"><div class="k">Amount deposited</div><div class="v">{fmt(result['principal'], currency)}</div></div>
@@ -293,7 +347,47 @@ def main() -> None:
         </div>
         """)
 
-        tab_growth, tab_compare, tab_table = st.tabs(["📈 Growth", "⚖️ Simple vs Compound", "📋 Schedule"])
+        tab_growth, tab_dates, tab_compare, tab_table = st.tabs(
+            ["📈 Growth", "📅 Withdraw on…", "⚖️ Simple vs Compound", "📋 Schedule"]
+        )
+
+        with tab_dates:
+            html('<div class="note">Pick any withdrawal date to see how much you would receive on that day.</div>')
+            pick = st.date_input("Withdraw on", value=end, format="DD/MM/YYYY",
+                                 min_value=start + timedelta(days=1), max_value=start + timedelta(days=36500))
+            pick_years = years if pick == end else years_between(start, pick)
+            at_pick = calculate(amount, pick_years, rate, interest_type, periods)
+            diff = at_pick["total"] - result["total"]
+            if pick == end:
+                diff_text = "This is your planned withdrawal date."
+            elif diff < 0:
+                diff_text = f"<b class='neg'>−{fmt(-diff, currency)}</b> compared with withdrawing on {fmt_date(end)}."
+            else:
+                diff_text = f"<b>+{fmt(diff, currency)}</b> compared with withdrawing on {fmt_date(end)}."
+            html(f"""
+            <div class="compare">
+              <div class="cmp best"><div class="t">If you withdraw on {fmt_date(pick)}</div>
+                <div class="v">{fmt(at_pick['total'], currency)}</div>
+                <div class="d">+{fmt(at_pick['interest'], currency)} interest · {(pick - start).days:,} days</div></div>
+              <div class="cmp"><div class="t">Planned · {fmt_date(end)}</div>
+                <div class="v">{fmt(result['total'], currency)}</div>
+                <div class="d">+{fmt(result['interest'], currency)} interest</div></div>
+            </div>
+            <div class="note">{diff_text}</div>
+            """)
+
+            st.markdown("**Quick view: amount by withdrawal date**")
+            milestones = []
+            for months, label in [(1, "1 month"), (3, "3 months"), (6, "6 months"), (12, "1 year"),
+                                  (24, "2 years"), (36, "3 years"), (60, "5 years"), (120, "10 years")]:
+                res = calculate(amount, months / 12, rate, interest_type, periods)
+                milestones.append({
+                    "Withdrawal date": fmt_date(add_months(start, months)),
+                    "After": label,
+                    "You receive": fmt(res["total"], currency),
+                    "Interest": fmt(res["interest"], currency),
+                })
+            st.dataframe(pd.DataFrame(milestones), hide_index=True, width="stretch")
 
         with tab_growth:
             data = growth_curve(amount, years, rate, interest_type, periods)
@@ -316,7 +410,7 @@ def main() -> None:
                 .configure_axis(labelColor=MUTED, titleColor=MUTED, domainColor=BORDER, tickColor=BORDER)
                 .configure_legend(labelColor=TEXT)
             )
-            st.altair_chart(chart, use_container_width=True)
+            st.altair_chart(chart, width="stretch")
 
         with tab_compare:
             simple = calculate(amount, years, rate, "Simple")
@@ -338,10 +432,13 @@ def main() -> None:
 
         with tab_table:
             schedule = yearly_schedule(amount, years, rate, interest_type, periods)
+            for r in schedule:
+                r["Date"] = end if r["Year"] == round(years, 2) else add_months(start, int(r["Year"]) * 12)
             table = pd.DataFrame(
-                [{"Year": r["Year"], "Interest": fmt(r["Interest"], currency), "Balance": fmt(r["Balance"], currency)} for r in schedule]
+                [{"Year": r["Year"], "Date": fmt_date(r["Date"]), "Interest": fmt(r["Interest"], currency),
+                  "Balance": fmt(r["Balance"], currency)} for r in schedule]
             )
-            st.dataframe(table, hide_index=True, use_container_width=True)
+            st.dataframe(table, hide_index=True, width="stretch")
             st.download_button(
                 "⬇ Download CSV",
                 pd.DataFrame(schedule).to_csv(index=False).encode(),
