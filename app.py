@@ -168,6 +168,20 @@ def interest_curve(start: date, end: date, years: float, amount: float, rate: fl
     return df
 
 
+def nonterm_curve(start: date, end: date, amount: float, nonterm_rate: float) -> pd.DataFrame:
+    """Interest at the non-term rate (simple, Actual/365) from deposit to maturity."""
+    total_days = (end - start).days
+    n = max(2, min(total_days, 60))
+    points = []
+    for i in range(n + 1):
+        d = start + timedelta(days=round(total_days * i / n))
+        points.append((d, round_money(amount * nonterm_rate / 100 * (d - start).days / 365)))
+    df = pd.DataFrame(points, columns=["Date", "Interest"])
+    df["Date"] = pd.to_datetime(df["Date"])
+    df["Balance"] = amount + df["Interest"]
+    return df
+
+
 ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
         "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
 TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
@@ -316,6 +330,12 @@ html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
 .chart-head {{ display:flex; justify-content:space-between; align-items:flex-end; margin:.4rem 0 .2rem; }}
 .chart-head .big {{ color:{MINT}; font-size:1.6rem; font-weight:800; }}
 .chart-head .small {{ color:{MUTED}; font-size:.85rem; }}
+.chart-head .mid {{ color:{TEXT}; font-size:1.15rem; font-weight:700; }}
+.chart-head .neg {{ color:{RED}; }}
+.legend {{ display:flex; flex-wrap:wrap; gap:1.2rem; color:{MUTED}; font-size:.8rem; margin:.6rem 0 .2rem; }}
+.legend span {{ display:flex; align-items:center; gap:.45rem; }}
+.legend i {{ display:inline-block; width:22px; height:4px; border-radius:2px; }}
+.legend i.dash {{ height:0; border-top:3px dashed; background:none !important; }}
 
 /* Tabs */
 button[data-baseweb="tab"] {{ font-weight:600; }}
@@ -329,7 +349,8 @@ def html(markup: str) -> None:
     st.markdown(markup, unsafe_allow_html=True)
 
 
-def growth_chart(df: pd.DataFrame, view: str, payout: str, currency: str, withdraw=None) -> alt.LayerChart:
+def growth_chart(df: pd.DataFrame, view: str, payout: str, currency: str,
+                 nt_df: pd.DataFrame = None, withdraw=None, withdraw_value=None) -> alt.LayerChart:
     """Gradient area chart with hover tooltip and a label on the final value."""
     field = "Interest" if view == "Interest" else "Balance"
     df = df.copy()
@@ -373,13 +394,30 @@ def growth_chart(df: pd.DataFrame, view: str, payout: str, currency: str, withdr
                                color=TEXT).encode(text="Label:N")
 
     layers = [area, rule, dots, end_dot, end_label]
-    if withdraw is not None and df["Date"].min() < pd.Timestamp(withdraw) < df["Date"].max():
-        # Early withdrawal: show where the client takes the money out
-        marker = pd.DataFrame({"Date": [pd.Timestamp(withdraw)], "Text": ["Early withdrawal"]})
+
+    # Second curve: what the non-term rate pays over the same period
+    if nt_df is not None:
+        nt = nt_df.copy()
+        nt["Label"] = nt[field].map(lambda v: fmt(v, currency))
+        nt_base = alt.Chart(nt).encode(x="Date:T", y=alt.Y(f"{field}:Q", scale=y_scale, stack=None))
+        layers.append(nt_base.mark_line(color=RED, strokeWidth=2.5, strokeDash=[7, 4], clip=True))
+        layers.append(nt_base.mark_circle(size=60, color=RED, opacity=0).encode(
+            tooltip=[alt.Tooltip("Date:T", title="Date", format="%d %b %Y"),
+                     alt.Tooltip("Label:N", title=f"{field} (non-term)")]))
+
+    if withdraw is not None and withdraw_value is not None \
+            and df["Date"].min() < pd.Timestamp(withdraw) < df["Date"].max():
+        # Early withdrawal: the client gets the non-term amount on that day
+        marker = pd.DataFrame({"Date": [pd.Timestamp(withdraw)], "Value": [withdraw_value],
+                               "Label": [fmt(withdraw_value, currency)], "Text": ["Your withdrawal"]})
         mbase = alt.Chart(marker).encode(x="Date:T")
-        layers.append(mbase.mark_rule(color=RED, strokeWidth=2, strokeDash=[6, 4]))
+        layers.append(mbase.mark_rule(color=RED, strokeWidth=1.5, strokeDash=[3, 3], opacity=0.7))
         layers.append(mbase.mark_text(align="right", dx=-6, dy=4, color=RED, fontWeight="bold", fontSize=12)
                       .encode(y=alt.value(12), text="Text:N"))
+        point = mbase.encode(y=alt.Y("Value:Q", scale=y_scale))
+        layers.append(point.mark_circle(size=150, color=RED, stroke="#fff", strokeWidth=2))
+        layers.append(point.mark_text(align="left", dx=10, dy=-12, color=RED, fontWeight="bold", fontSize=14)
+                      .encode(text="Label:N"))
 
     return (
         alt.layer(*layers)
@@ -557,19 +595,30 @@ def main() -> None:
             view = st.segmented_control("Chart view", ["Interest", "Total balance"], default="Interest",
                                         label_visibility="collapsed") or "Interest"
             curve = interest_curve(start, end, years, amount, rate, interest_type, periods, payout, payments, result)
-            caption = {"end": "Interest earned so far", "monthly": "Interest paid to you so far",
-                       "upfront": "Interest paid to you on day one"}[payout]
+            nt_curve = nonterm_curve(start, end, amount, nonterm_rate)
+            key = "interest" if view == "Interest" else "total"
+            sign = "+" if view == "Interest" else ""
+            what = "Interest" if view == "Interest" else "Deposit + interest"
             if status == "early":
-                caption = "Interest if you keep the money until maturity"
-            headline = result["interest"] if view == "Interest" else result["total"]
+                head_left = (f'<div class="small">{what} you get on {fmt_date(withdraw)} · non-term rate</div>'
+                             f'<div class="big neg">{sign}{fmt(received[key], currency)}</div>')
+                head_right = (f'<div class="small">If kept until {fmt_date(end)}</div>'
+                              f'<div class="mid">{sign}{fmt(result[key], currency)}</div>')
+            else:
+                head_left = (f'<div class="small">{what} at maturity · fixed-term rate</div>'
+                             f'<div class="big">{sign}{fmt(result[key], currency)}</div>')
+                head_right = (f'<div class="small">If withdrawn early · non-term rate</div>'
+                              f'<div class="mid neg">{sign}{fmt(early[key], currency)}</div>')
             html(f"""
-            <div class="chart-head">
-              <div><div class="small">{caption if view == "Interest" else "Deposit + interest"}</div>
-                   <div class="big">{"+" if view == "Interest" else ""}{fmt(headline, currency)}</div></div>
-              <div class="small">by {fmt_date(end)}</div>
+            <div class="chart-head"><div>{head_left}</div><div style="text-align:right">{head_right}</div></div>
+            <div class="legend">
+              <span><i style="background:{MINT}"></i>Fixed-term rate {rate:.2f}% (kept until maturity)</span>
+              <span><i class="dash" style="border-color:{RED}"></i>Non-term rate {nonterm_rate:.2f}% (early withdrawal)</span>
             </div>
             """)
-            st.altair_chart(growth_chart(curve, view, payout, currency, withdraw), width="stretch")
+            chart = growth_chart(curve, view, payout, currency, nt_curve, withdraw,
+                                 received[key] if status == "early" else None)
+            st.altair_chart(chart, width="stretch")
 
         # ----------------------------------------------------- withdraw on…
         with tab_dates:
