@@ -139,6 +139,23 @@ def years_between(start: date, end: date) -> float:
     return (end - start).days / 365
 
 
+def amount_on(pick: date, start: date, end: date, amount: float, maturity: dict, nonterm_rate: float):
+    """
+    What you receive if you withdraw on `pick`:
+      - before the end of the term: the fixed-term rate is lost, the bank pays the
+        non-term rate (simple interest, Actual/365) on the deposit;
+      - on the end date: the fixed-term result;
+      - after the end date: the amount at maturity keeps earning the non-term rate.
+    Returns (result dict, status) with status "early", "maturity" or "after".
+    """
+    if pick < end:
+        return simple_interest(amount, nonterm_rate, years_between(start, pick)), "early"
+    if pick == end:
+        return maturity, "maturity"
+    grown = simple_interest(maturity["total"], nonterm_rate, years_between(end, pick))
+    return build_result(amount, grown["total"]), "after"
+
+
 def fmt_date(d: date) -> str:
     return d.strftime("%d %b %Y")
 
@@ -218,6 +235,7 @@ html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
 .kpi .k {{ color:{MUTED}; font-size:.8rem; margin-bottom:.35rem; }}
 .kpi .v {{ color:{TEXT}; font-size:1.15rem; font-weight:700; font-variant-numeric: tabular-nums; }}
 .kpi .v.gain {{ color:{MINT}; }}
+.kpi .v.neg {{ color:#F87171; }}
 
 /* Comparison */
 .compare {{ display:grid; grid-template-columns: 1fr 1fr; gap:.75rem; margin:.5rem 0 1rem; }}
@@ -303,13 +321,19 @@ def main() -> None:
             def rate_from_input():
                 st.session_state.rate_slider = min(st.session_state.rate_input, SLIDER_MAX)
 
-            st.markdown("**Annual interest rate (%)**")
+            st.markdown("**Fixed-term interest rate (% / year)**")
             r1, r2 = st.columns([1.5, 1], vertical_alignment="center")
             r1.slider("Rate slider", min_value=0.0, max_value=SLIDER_MAX, step=0.05, format="%.2f%%",
                       key="rate_slider", on_change=rate_from_slider, label_visibility="collapsed")
             r2.number_input("Rate", min_value=0.0, max_value=100.0, step=0.05, format="%.2f",
                             key="rate_input", on_change=rate_from_input, label_visibility="collapsed")
             rate = st.session_state.rate_input
+
+            nonterm_rate = st.number_input(
+                "Non-term interest rate (% / year)", min_value=0.0, max_value=100.0, value=0.2, step=0.05, format="%.2f",
+                help="Rate the bank pays if you withdraw before the end of the term (instead of the fixed-term rate), "
+                     "and on money left in the account after the term ends.",
+            )
 
             interest_type = st.radio("Interest type", ["Compound", "Simple"], horizontal=True)
             periods = 12
@@ -328,8 +352,10 @@ def main() -> None:
             return
 
         apy = effective_annual_rate(rate, interest_type, periods)
-        dbl = doubling_time(rate, interest_type, periods)
         mode_label = f"{interest_type} · {freq.lower()}" if freq else interest_type
+        # Withdrawing the day before the end of term = whole period paid at the non-term rate
+        early, _ = amount_on(end - timedelta(days=1), start, end, amount, result, nonterm_rate) \
+            if (end - start).days > 1 else (result, None)
 
         html(f"""
         <div class="result">
@@ -342,8 +368,8 @@ def main() -> None:
         <div class="kpis">
           <div class="kpi"><div class="k">Amount deposited</div><div class="v">{fmt(result['principal'], currency)}</div></div>
           <div class="kpi"><div class="k">Interest earned</div><div class="v gain">+{fmt(result['interest'], currency)}</div></div>
+          <div class="kpi"><div class="k">If withdrawn before term</div><div class="v neg">{fmt(early['total'], currency)}</div></div>
           <div class="kpi"><div class="k">Effective yield (APY)</div><div class="v">{apy:.2f}%</div></div>
-          <div class="kpi"><div class="k">Doubles in</div><div class="v">{f"{dbl:.1f} yrs" if dbl else "—"}</div></div>
         </div>
         """)
 
@@ -355,9 +381,16 @@ def main() -> None:
             html('<div class="note">Pick any withdrawal date to see how much you would receive on that day.</div>')
             pick = st.date_input("Withdraw on", value=end, format="DD/MM/YYYY",
                                  min_value=start + timedelta(days=1), max_value=start + timedelta(days=36500))
-            pick_years = years if pick == end else years_between(start, pick)
-            at_pick = calculate(amount, pick_years, rate, interest_type, periods)
+            at_pick, status = amount_on(pick, start, end, amount, result, nonterm_rate)
             diff = at_pick["total"] - result["total"]
+            if status == "early":
+                rule = (f"⚠️ <b class='neg'>Early withdrawal</b>: you lose the fixed-term rate ({rate:.2f}%). "
+                        f"The bank pays the non-term rate ({nonterm_rate:.2f}%) for {(pick - start).days:,} days.")
+            elif status == "after":
+                rule = (f"Term ended on {fmt_date(end)}. The amount at maturity then earns the non-term rate "
+                        f"({nonterm_rate:.2f}%) for {(pick - end).days:,} more days.")
+            else:
+                rule = f"✅ End of term: you get the full fixed-term rate ({rate:.2f}%)."
             if pick == end:
                 diff_text = "This is your planned withdrawal date."
             elif diff < 0:
@@ -373,17 +406,24 @@ def main() -> None:
                 <div class="v">{fmt(result['total'], currency)}</div>
                 <div class="d">+{fmt(result['interest'], currency)} interest</div></div>
             </div>
-            <div class="note">{diff_text}</div>
+            <div class="note">{rule}<br>{diff_text}</div>
             """)
 
             st.markdown("**Quick view: amount by withdrawal date**")
             milestones = []
-            for months, label in [(1, "1 month"), (3, "3 months"), (6, "6 months"), (12, "1 year"),
-                                  (24, "2 years"), (36, "3 years"), (60, "5 years"), (120, "10 years")]:
-                res = calculate(amount, months / 12, rate, interest_type, periods)
+            dates = [(add_months(start, m), label) for m, label in
+                     [(1, "1 month"), (3, "3 months"), (6, "6 months"), (12, "1 year"),
+                      (24, "2 years"), (36, "3 years"), (60, "5 years"), (120, "10 years")]]
+            if end not in [d for d, _ in dates]:
+                dates.append((end, "End of term"))
+            for d, label in sorted(dates):
+                res, st_ = amount_on(d, start, end, amount, result, nonterm_rate)
                 milestones.append({
-                    "Withdrawal date": fmt_date(add_months(start, months)),
+                    "Withdrawal date": fmt_date(d),
                     "After": label,
+                    "Rate applied": {"early": f"Non-term {nonterm_rate:.2f}%",
+                                     "maturity": f"Fixed-term {rate:.2f}%",
+                                     "after": f"Fixed-term, then non-term {nonterm_rate:.2f}%"}[st_],
                     "You receive": fmt(res["total"], currency),
                     "Interest": fmt(res["interest"], currency),
                 })
